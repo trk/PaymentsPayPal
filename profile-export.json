@@ -1,0 +1,11 @@
+{
+	"label": "PaymentsPayPal",
+	"tablePolicies": {},
+	"tableJsonSecretFields": [],
+	"warnings": [
+		{
+			"severity": "info",
+			"message": "PaymentsPayPal gateway secrets (client_secret) are stored encrypted inside Payments gateway records."
+		}
+	]
+}

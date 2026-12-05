@@ -1,0 +1,42 @@
+{
+	"name": "trk/processwire-payments-paypal",
+	"description": "Standalone PayPal REST v2 payment, hosted/overlay checkout, partial capture/refund, subscription, dispute, and webhook driver for Payments.",
+	"type": "pw-module",
+	"license": "MIT",
+	"keywords": [
+		"processwire",
+		"totoglu",
+		"payments",
+		"paypal",
+		"orders-v2",
+		"subscriptions",
+		"webhooks"
+	],
+	"homepage": "https://github.com/trk/PaymentsPayPal",
+	"authors": [
+		{
+			"name": "Iskender TOTOGLU",
+			"email": "iskender@totoglu.com",
+			"homepage": "https://totoglu.com/"
+		}
+	],
+	"require": {
+		"php": ">=8.4",
+		"trk/processwire-currency": "^1.0",
+		"trk/processwire-payments": "^1.0"
+	},
+	"autoload": {
+		"psr-4": {
+			"Totoglu\\PaymentsPayPal\\": "src/"
+		}
+	},
+	"config": {
+		"process-timeout": 0,
+		"sort-packages": true,
+		"allow-plugins": {
+			"hari/pw-module": true
+		}
+	},
+	"minimum-stability": "dev",
+	"prefer-stable": true
+}
