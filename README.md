@@ -1,5 +1,7 @@
 # PaymentsPayPal
 
+> **Documentation:** [docs.totoglu.com/payments/driver-paypal/](https://docs.totoglu.com/payments/driver-paypal/)
+
 Official pure-PHP PayPal REST v2 driver module for `Payments`, supporting PayPal Orders v2 hosted/overlay checkout (`CAPTURE` & `AUTHORIZE`), full and partial captures, authorization voids, full and partial refunds, PayPal Billing Subscriptions v1 (with per-seat quantity revision), marketplace split payments (`purchase_units[].payee` & `payment_instruction.platform_fees`), Partner Referrals sub-merchant onboarding, Payouts transfers, transaction status reconciliation, gateway fee & net settlement extraction, dispute/chargeback and external refund webhook synchronization, and official `/v1/notifications/verify-webhook-signature` verification.
 
 ---
