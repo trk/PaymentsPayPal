@@ -6,7 +6,7 @@ namespace ProcessWire;
 
 return [
 	'title' => 'Payments — PayPal REST v2 Driver',
-	'version' => 10,
+	'version' => 11,
 	'summary' => 'Standalone PayPal REST v2 payment, hosted/overlay checkout, partial capture/refund, subscription, dispute, and webhook driver for Payments.',
 	'href' => 'https://github.com/trk/PaymentsPayPal',
 	'author' => 'İskender Totoğlu',
