@@ -209,7 +209,7 @@ final class PayPalGateway extends Wire implements
 			throw new WireException('PayPal capture amount cannot exceed authorized amount.');
 		}
 
-		$isFinal = $amount === null || $amount->amountMinor >= $authTx->paymentAmount->amountMinor;
+		$isFinal = !empty($gatewayConfig['_final_capture']) || $amount === null || $amount->amountMinor >= $authTx->paymentAmount->amountMinor;
 
 		$payload = [
 			'amount' => $this->formatPayPalMoney($captureMoney),
@@ -520,19 +520,76 @@ final class PayPalGateway extends Wire implements
 	 */
 	public function fetchTransactionStatus(TransactionRecord $tx, array $gatewayConfig): TransactionOutcome
 	{
-		$orderId = trim($tx->externalReference);
-		if ($orderId === '') {
-			throw new WireException('PayPal status check requires a valid order externalReference.');
+		$extId = trim($tx->externalReference);
+		if ($extId === '') {
+			throw new WireException('PayPal status check requires a valid externalReference.');
 		}
-		self::assertValidPayPalId($orderId, 'Order');
+		self::assertValidPayPalId($extId, 'Transaction');
 
-		$order = $this->client()->request('GET', '/v2/checkout/orders/' . rawurlencode($orderId), $gatewayConfig);
+		if ($tx->type === TransactionType::Void) {
+			$auth = $this->client()->request('GET', '/v2/payments/authorizations/' . rawurlencode($extId), $gatewayConfig);
+			$authStatus = strtoupper(trim((string) ($auth['status'] ?? '')));
+			$mapped = match ($authStatus) {
+				'VOIDED' => TransactionStatus::Success,
+				'CAPTURED', 'PARTIALLY_CAPTURED', 'DENIED', 'EXPIRED' => TransactionStatus::Failed,
+				default => TransactionStatus::Pending,
+			};
+
+			return new TransactionOutcome(
+				status: $mapped,
+				externalReference: (string) ($auth['id'] ?? $extId),
+				message: 'PayPal authorization void status: ' . ($authStatus !== '' ? $authStatus : 'PENDING') . '.',
+				rawResponse: $auth,
+			);
+		}
+
+		if ($tx->type === TransactionType::Capture) {
+			$cap = $this->client()->request('GET', '/v2/payments/captures/' . rawurlencode($extId), $gatewayConfig);
+			$capStatus = strtoupper(trim((string) ($cap['status'] ?? '')));
+			$mapped = match ($capStatus) {
+				'COMPLETED', 'PARTIALLY_REFUNDED', 'REFUNDED' => TransactionStatus::Success,
+				'DECLINED', 'FAILED' => TransactionStatus::Failed,
+				default => TransactionStatus::Pending,
+			};
+			[$feeMinor, $netMinor] = $this->extractPayPalFees($cap, $tx->paymentAmount->currency, $tx->paymentAmount->minorUnits);
+
+			return new TransactionOutcome(
+				status: $mapped,
+				externalReference: (string) ($cap['id'] ?? $extId),
+				message: 'PayPal capture status: ' . ($capStatus !== '' ? $capStatus : 'PENDING') . '.',
+				settledAmount: $mapped === TransactionStatus::Success ? $tx->paymentAmount : null,
+				rawResponse: $cap,
+				feeMinor: $feeMinor,
+				netMinor: $netMinor,
+			);
+		}
+
+		if ($tx->type === TransactionType::Refund) {
+			$ref = $this->client()->request('GET', '/v2/payments/refunds/' . rawurlencode($extId), $gatewayConfig);
+			$refStatus = strtoupper(trim((string) ($ref['status'] ?? '')));
+			$mapped = match ($refStatus) {
+				'COMPLETED' => TransactionStatus::Success,
+				'FAILED' => TransactionStatus::Failed,
+				'CANCELLED' => TransactionStatus::Canceled,
+				default => TransactionStatus::Pending,
+			};
+
+			return new TransactionOutcome(
+				status: $mapped,
+				externalReference: (string) ($ref['id'] ?? $extId),
+				message: 'PayPal refund status: ' . ($refStatus !== '' ? $refStatus : 'PENDING') . '.',
+				settledAmount: $mapped === TransactionStatus::Success ? $tx->paymentAmount : null,
+				rawResponse: $ref,
+			);
+		}
+
+		$order = $this->client()->request('GET', '/v2/checkout/orders/' . rawurlencode($extId), $gatewayConfig);
 		$orderStatus = strtoupper(trim((string) ($order['status'] ?? '')));
 		if ($orderStatus === 'COMPLETED') {
-			$this->assertOrderMatchesTransaction($order, $orderId, $tx);
+			$this->assertOrderMatchesTransaction($order, $extId, $tx);
 		}
 
-		return $this->mapOrderToOutcome($order, $orderId, $tx, $orderStatus);
+		return $this->mapOrderToOutcome($order, $extId, $tx, $orderStatus);
 	}
 
 	/**
@@ -574,20 +631,21 @@ final class PayPalGateway extends Wire implements
 			$body['subscriber'] = $subscriber;
 		}
 
-		$returnUrl = self::sanitizeHttpUrl(trim((string) ($payload['return_url'] ?? '')));
-		$cancelUrl = self::sanitizeHttpUrl(trim((string) ($payload['cancel_url'] ?? ($returnUrl !== '' ? $returnUrl : ''))));
+		$returnUrl = $this->normalizeHttpUrl(trim((string) ($payload['return_url'] ?? '')));
+		$rawCancel = trim((string) ($payload['cancel_url'] ?? ''));
+		$cancelUrl = $rawCancel !== '' ? $this->normalizeHttpUrl($rawCancel) : '';
+		if ($cancelUrl === '') {
+			$cancelUrl = $returnUrl;
+		}
 		$brandName = trim((string) ($gatewayConfig['brand_name'] ?? ''));
-		$appCtx = [];
-		if ($brandName !== '') {
-			$appCtx['brand_name'] = $brandName;
-		}
-		if ($returnUrl !== '') {
-			$appCtx['return_url'] = $returnUrl;
-		}
-		if ($cancelUrl !== '') {
-			$appCtx['cancel_url'] = $cancelUrl;
-		}
-		if ($appCtx !== []) {
+		if ($returnUrl !== '' && $cancelUrl !== '') {
+			$appCtx = [
+				'return_url' => $returnUrl,
+				'cancel_url' => $cancelUrl,
+			];
+			if ($brandName !== '') {
+				$appCtx['brand_name'] = $brandName;
+			}
 			$body['application_context'] = $appCtx;
 		}
 
@@ -604,11 +662,14 @@ final class PayPalGateway extends Wire implements
 			throw new WireException('PayPal subscription response did not include an id.');
 		}
 
+		$approveUrl = self::sanitizePayPalRedirectUrl(self::extractHateoasLink($data, ['approve']));
+
 		return [
 			'subscriptionId' => $subId,
 			'customerId' => trim((string) ($data['subscriber']['payer_id'] ?? '')),
 			'status' => self::mapPayPalSubscriptionStatus((string) ($data['status'] ?? 'APPROVAL_PENDING')),
-			'approve_url' => self::sanitizePayPalRedirectUrl(self::extractHateoasLink($data, ['approve'])),
+			'approve_url' => $approveUrl,
+			'redirectUrl' => $approveUrl,
 			'raw' => $data,
 		];
 	}
@@ -726,11 +787,20 @@ final class PayPalGateway extends Wire implements
 		$subId = trim($subscriptionExternalId);
 		self::assertValidPayPalId($subId, 'Subscription');
 
+		if (!$immediately) {
+			return [
+				'subscriptionId' => $subId,
+				'status' => 'active',
+				'cancelAtPeriodEnd' => true,
+				'deferred' => true,
+			];
+		}
+
 		$this->client()->request(
 			'POST',
 			'/v1/billing/subscriptions/' . rawurlencode($subId) . '/cancel',
 			$gatewayConfig,
-			['reason' => $immediately ? 'Canceled immediately.' : 'Canceled at period end.']
+			['reason' => 'Canceled immediately.']
 		);
 
 		return ['subscriptionId' => $subId, 'status' => 'canceled', 'cancelAtPeriodEnd' => false];
@@ -743,7 +813,28 @@ final class PayPalGateway extends Wire implements
 	 */
 	public function reactivateSubscription(string $subscriptionExternalId, array $gatewayConfig): array
 	{
-		return $this->resumeSubscription($subscriptionExternalId, $gatewayConfig);
+		$subId = trim($subscriptionExternalId);
+		self::assertValidPayPalId($subId, 'Subscription');
+
+		$resp = $this->client()->request(
+			'GET',
+			'/v1/billing/subscriptions/' . rawurlencode($subId),
+			$gatewayConfig
+		);
+		$remoteStatus = strtoupper(trim((string) ($resp['status'] ?? '')));
+		if ($remoteStatus === 'ACTIVE') {
+			return [
+				'subscriptionId' => $subId,
+				'status' => 'active',
+				'cancelAtPeriodEnd' => false,
+				'raw' => $resp,
+			];
+		}
+		if ($remoteStatus === 'SUSPENDED') {
+			return $this->resumeSubscription($subId, $gatewayConfig);
+		}
+
+		throw new WireException("PayPal subscription '{$subId}' cannot be reactivated from status '{$remoteStatus}'.");
 	}
 
 	/**
@@ -854,6 +945,7 @@ final class PayPalGateway extends Wire implements
 			: ('item_' . bin2hex(random_bytes(6)));
 		$note = mb_substr(trim((string) ($metadata['note'] ?? 'Marketplace payout')), 0, 1000, 'UTF-8');
 
+		$payoutMoney = $this->formatPayPalMoney($amount);
 		$body = [
 			'sender_batch_header' => [
 				'sender_batch_id' => substr($batchId, 0, 127),
@@ -862,7 +954,10 @@ final class PayPalGateway extends Wire implements
 			'items' => [
 				[
 					'recipient_type' => str_contains($dest, '@') ? 'EMAIL' : 'PAYPAL_ID',
-					'amount' => $this->formatPayPalMoney($amount),
+					'amount' => [
+						'currency' => $payoutMoney['currency_code'],
+						'value' => $payoutMoney['value'],
+					],
 					'receiver' => $dest,
 					'sender_item_id' => $senderItemId,
 					'note' => $note,
@@ -936,8 +1031,9 @@ final class PayPalGateway extends Wire implements
 			$txExternalRef = $parentRef !== '' ? $parentRef : null;
 
 			$disputeAmount = is_array($resource['dispute_amount'] ?? null) ? $resource['dispute_amount'] : [];
-			$currency = strtoupper(trim((string) ($disputeAmount['currency_code'] ?? 'USD')));
-			$amountMinor = $this->parsePayPalMoneyMinor($disputeAmount['value'] ?? null, $currency);
+			$rawDisputeCurrency = strtoupper(trim((string) ($disputeAmount['currency_code'] ?? '')));
+			$currency = preg_match('/^[A-Z]{3}$/', $rawDisputeCurrency) === 1 ? $rawDisputeCurrency : '';
+			$amountMinor = $this->parsePayPalMoneyMinor($disputeAmount['value'] ?? null, $currency !== '' ? $currency : 'USD');
 			$reason = trim((string) ($resource['reason'] ?? ''));
 			$rawStatus = strtoupper(trim((string) ($resource['status'] ?? '')));
 			$outcomeCode = strtoupper(trim((string) ($resource['dispute_outcome']['outcome_code'] ?? '')));
@@ -965,12 +1061,13 @@ final class PayPalGateway extends Wire implements
 			$refundId = trim((string) ($resource['id'] ?? ''));
 			$parentCaptureId = self::extractCaptureIdFromLinks($resource);
 			$orderId = trim((string) ($resource['supplementary_data']['related_ids']['order_id'] ?? ''));
-			$parentRef = $orderId !== '' ? $orderId : $parentCaptureId;
-			$txExternalRef = $parentRef !== '' ? $parentRef : ($refundId !== '' ? $refundId : null);
+			$parentRef = $parentCaptureId !== '' ? $parentCaptureId : $orderId;
+			$txExternalRef = $orderId !== '' ? $orderId : ($parentCaptureId !== '' ? $parentCaptureId : ($refundId !== '' ? $refundId : null));
 
 			$amtObj = is_array($resource['amount'] ?? null) ? $resource['amount'] : [];
-			$currency = strtoupper(trim((string) ($amtObj['currency_code'] ?? 'USD')));
-			$amountMinor = $this->parsePayPalMoneyMinor($amtObj['value'] ?? null, $currency);
+			$rawRefCurrency = strtoupper(trim((string) ($amtObj['currency_code'] ?? '')));
+			$currency = preg_match('/^[A-Z]{3}$/', $rawRefCurrency) === 1 ? $rawRefCurrency : '';
+			$amountMinor = $this->parsePayPalMoneyMinor($amtObj['value'] ?? null, $currency !== '' ? $currency : 'USD');
 
 			if ($amountMinor > 0) {
 				$refundMeta = [
@@ -985,7 +1082,24 @@ final class PayPalGateway extends Wire implements
 		} elseif (str_starts_with($eventType, 'PAYMENT.CAPTURE.')) {
 			$captureId = trim((string) ($resource['id'] ?? ''));
 			$orderId = trim((string) ($resource['supplementary_data']['related_ids']['order_id'] ?? ''));
-			$txExternalRef = $orderId !== '' ? $orderId : ($captureId !== '' ? $captureId : null);
+			$authId = trim((string) ($resource['supplementary_data']['related_ids']['authorization_id'] ?? ''));
+			if ($authId === '' && is_array($resource['links'] ?? null)) {
+				foreach ($resource['links'] as $link) {
+					if (is_array($link) && strtolower((string) ($link['rel'] ?? '')) === 'up') {
+						$href = (string) ($link['href'] ?? '');
+						if (str_contains($href, '/authorizations/')) {
+							$authId = 'auth';
+							break;
+						}
+					}
+				}
+			}
+			if ($authId !== '' && $captureId !== '') {
+				$txExternalRef = $captureId;
+				$txHash = null;
+			} else {
+				$txExternalRef = $orderId !== '' ? $orderId : ($captureId !== '' ? $captureId : null);
+			}
 
 			$newStatus = match ($eventType) {
 				'PAYMENT.CAPTURE.COMPLETED' => TransactionStatus::Success,
@@ -993,6 +1107,10 @@ final class PayPalGateway extends Wire implements
 				'PAYMENT.CAPTURE.PENDING' => TransactionStatus::Pending,
 				default => null,
 			};
+
+			if ($captureId !== '') {
+				$decoded['_settlement_meta'] = ['capture_id' => $captureId];
+			}
 
 			$currency = strtoupper(trim((string) ($resource['amount']['currency_code'] ?? 'USD')));
 			$minorUnits = Money::zero(preg_match('/^[A-Z]{3}$/', $currency) === 1 ? $currency : 'USD')->minorUnits;
@@ -1005,6 +1123,22 @@ final class PayPalGateway extends Wire implements
 				'CHECKOUT.ORDER.VOIDED' => TransactionStatus::Canceled,
 				default => TransactionStatus::Pending,
 			};
+			$firstUnit = is_array($resource['purchase_units'][0] ?? null) ? $resource['purchase_units'][0] : [];
+			$firstCap = is_array($firstUnit['payments']['captures'][0] ?? null) ? $firstUnit['payments']['captures'][0] : null;
+			$firstAuth = is_array($firstUnit['payments']['authorizations'][0] ?? null) ? $firstUnit['payments']['authorizations'][0] : null;
+			$settlementMeta = [];
+			if ($firstCap !== null && is_string($firstCap['id'] ?? null) && trim($firstCap['id']) !== '') {
+				$settlementMeta['capture_id'] = trim($firstCap['id']);
+				$capCurr = strtoupper(trim((string) ($firstCap['amount']['currency_code'] ?? 'USD')));
+				$capScale = Money::zero(preg_match('/^[A-Z]{3}$/', $capCurr) === 1 ? $capCurr : 'USD')->minorUnits;
+				[$feeMinor, $netMinor] = $this->extractPayPalFees($firstCap, $capCurr, $capScale);
+			}
+			if ($firstAuth !== null && is_string($firstAuth['id'] ?? null) && trim($firstAuth['id']) !== '') {
+				$settlementMeta['authorization_id'] = trim($firstAuth['id']);
+			}
+			if ($settlementMeta !== []) {
+				$decoded['_settlement_meta'] = $settlementMeta;
+			}
 		} elseif ($eventType === 'PAYMENT.AUTHORIZATION.VOIDED') {
 			$authId = trim((string) ($resource['id'] ?? ''));
 			$orderId = trim((string) ($resource['supplementary_data']['related_ids']['order_id'] ?? ''));
@@ -1069,7 +1203,11 @@ final class PayPalGateway extends Wire implements
 		if ($cleanReturnUrl !== '') {
 			$experience['return_url'] = $cleanReturnUrl;
 		}
-		$cleanCancelUrl = self::sanitizeHttpUrl($request->cancelUrl !== '' ? $request->cancelUrl : $request->returnUrl);
+		$cleanCancelUrl = self::sanitizeHttpUrl($request->cancelUrl);
+		if ($cleanCancelUrl === '' && $cleanReturnUrl !== '') {
+			$sep = str_contains($cleanReturnUrl, '?') ? '&' : '?';
+			$cleanCancelUrl = $cleanReturnUrl . $sep . 'canceled=1';
+		}
 		if ($cleanCancelUrl !== '') {
 			$experience['cancel_url'] = $cleanCancelUrl;
 		}
@@ -1483,23 +1621,46 @@ final class PayPalGateway extends Wire implements
 		$amtObj = is_array($resource['amount'] ?? null)
 			? $resource['amount']
 			: (is_array($resource['billing_info']['last_payment']['amount'] ?? null) ? $resource['billing_info']['last_payment']['amount'] : []);
-		$currency = strtoupper(trim((string) ($amtObj['currency_code'] ?? ($amtObj['currency'] ?? 'USD'))));
+		$rawSubCurrency = strtoupper(trim((string) ($amtObj['currency_code'] ?? ($amtObj['currency'] ?? ''))));
+		$currency = preg_match('/^[A-Z]{3}$/', $rawSubCurrency) === 1 ? $rawSubCurrency : '';
 		$rawVal = $amtObj['value'] ?? ($amtObj['total'] ?? null);
-		$amountMinor = $this->parsePayPalMoneyMinor($rawVal, $currency);
+		$amountMinor = $this->parsePayPalMoneyMinor($rawVal, $currency !== '' ? $currency : 'USD');
 
-		return [
+		$invoiceStatus = match ($eventType) {
+			'PAYMENT.SALE.COMPLETED' => 'paid',
+			'BILLING.SUBSCRIPTION.PAYMENT.FAILED' => 'failed',
+			default => '',
+		};
+
+		$customSubId = trim((string) ($resource['custom_id'] ?? ''));
+		$periodStart = trim((string) ($resource['billing_info']['last_payment']['time'] ?? ($resource['start_time'] ?? '')));
+		$periodEnd = trim((string) ($resource['billing_info']['next_billing_time'] ?? ''));
+
+		$subPayload = [
 			'event_kind' => $eventKind,
 			'external_subscription_id' => $subId,
 			'external_customer_id' => trim((string) ($resource['subscriber']['payer_id'] ?? '')),
 			'status' => $status,
+			'invoice_status' => $invoiceStatus,
 			'plan_ref' => trim((string) ($resource['plan_id'] ?? '')),
 			'amount_minor' => $amountMinor,
-			'currency' => preg_match('/^[A-Z]{3}$/', $currency) === 1 ? $currency : 'USD',
+			'currency' => $currency,
 			'tax_minor' => 0,
 			'invoice_id' => $eventType === 'PAYMENT.SALE.COMPLETED' ? trim((string) ($resource['id'] ?? '')) : '',
 			'invoice_number' => '',
 			'invoice_pdf_url' => '',
 		];
+		if ($customSubId !== '') {
+			$subPayload['subscription_id'] = $customSubId;
+		}
+		if ($periodStart !== '') {
+			$subPayload['current_period_start'] = $periodStart;
+		}
+		if ($periodEnd !== '') {
+			$subPayload['current_period_end'] = $periodEnd;
+		}
+
+		return $subPayload;
 	}
 
 	/**
@@ -1589,7 +1750,7 @@ final class PayPalGateway extends Wire implements
 		}
 		try {
 			return max(0, Money::fromMajor($clean, $normCurr, $minorUnits)->amountMinor);
-		} catch (\InvalidArgumentException $e) {
+		} catch (\InvalidArgumentException|\OverflowException $e) {
 			throw new WireException('Invalid PayPal monetary value: ' . $e->getMessage(), 0, $e);
 		}
 	}
@@ -1845,6 +2006,28 @@ final class PayPalGateway extends Wire implements
 		}
 
 		return TransactionStatus::Success;
+	}
+
+	private function normalizeHttpUrl(string $rawUrl): string
+	{
+		$clean = trim($rawUrl);
+		if ($clean === '') {
+			return '';
+		}
+		if (str_starts_with($clean, '/') && !str_starts_with($clean, '//')) {
+			$root = $this->wire() instanceof \ProcessWire\ProcessWire
+				? rtrim((string) $this->wire()->config->urls->httpRoot, '/')
+				: '';
+			if ($root === '' || !preg_match('#^https?://#i', $root)) {
+				$host = $this->wire() instanceof \ProcessWire\ProcessWire
+					? trim((string) $this->wire()->config->httpHost)
+					: '';
+				$root = 'https://' . ($host !== '' ? $host : 'localhost');
+			}
+			$clean = $root . $clean;
+		}
+
+		return self::sanitizeHttpUrl($clean);
 	}
 
 	private static function sanitizeHttpUrl(string $rawUrl): string
