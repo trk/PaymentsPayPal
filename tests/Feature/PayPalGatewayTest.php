@@ -721,4 +721,334 @@ describe('PaymentsPayPal REST v2 gateway driver', function (): void {
 			payableReference: 'REF-EVIL',
 		), $config))->toThrow(\ProcessWire\WireException::class, 'valid HTTPS PayPal approval URL');
 	});
+
+	it('executes full Payments orchestrator E2E flows: Payouts v1 currency, webhook-first capture settlement + dispute/refund, PAYMENT.SALE.COMPLETED invoice paid + deferred cancel', function (): void {
+		$boot = bootPaymentsPayPalForTesting();
+		$payments = $boot['payments'];
+		$entries = \ProcessWire\Entries::requireInstance($payments);
+		$suffix = bin2hex(random_bytes(3));
+		$gwHandle = 'paypal-e2e-' . $suffix;
+		$planHandle = 'paypal-e2e-plan-' . $suffix;
+
+		$http = new FakePayPalFeatureTransport();
+		$prevTransport = $payments->http();
+		$payments->setHttpTransport($http);
+
+		$gwEntry = $payments->gateways()->saveGateway([
+			'handle' => $gwHandle,
+			'title' => 'PayPal E2E',
+			'driver_key' => 'paypal',
+			'mode' => 'sandbox',
+			'is_active' => 1,
+			'credentials' => [
+				'client_id' => 'cid_e2e_' . $suffix,
+				'client_secret' => 'csec_e2e_' . $suffix,
+			],
+			'settings' => [
+				'webhook_id' => 'WH-E2E-PP-1',
+				'brand_name' => 'E2E Store',
+			],
+		]);
+		$planEntry = $entries->create(\Totoglu\Payments\Storage\PaymentsBlueprints::TYPE_PLANS, [
+			'handle' => $planHandle,
+			'title' => 'PayPal E2E Plan',
+			'amount_minor' => 1900,
+			'currency' => 'USD',
+			'billing_interval' => 'month',
+			'interval_count' => 1,
+			'gateway_handle' => $gwHandle,
+			'gateway_plan_refs' => [$gwHandle => 'P-E2E-' . $suffix],
+			'is_active' => 1,
+		]);
+		$planEntry->status = \Totoglu\Entries\Entity\EntryItem::STATUS_PUBLISHED;
+		$entries->save($planEntry);
+
+		$whHeaders = [
+			'PAYPAL-TRANSMISSION-ID' => 'tr-e2e-1',
+			'PAYPAL-TRANSMISSION-TIME' => gmdate('Y-m-d\TH:i:s\Z'),
+			'PAYPAL-CERT-URL' => 'https://api.sandbox.paypal.com/v1/notifications/certs/CERT-E2E',
+			'PAYPAL-AUTH-ALGO' => 'SHA256withRSA',
+			'PAYPAL-TRANSMISSION-SIG' => 'sig_e2e==',
+		];
+
+		$invoicePaidHooks = 0;
+		$disputeOpenedHooks = 0;
+		$h1 = (string) $payments->addHookAfter('Payments::afterInvoicePaid', static function () use (&$invoicePaidHooks): void {
+			$invoicePaidHooks++;
+		});
+		$h2 = (string) $payments->addHookAfter('Payments::afterDisputeOpened', static function () use (&$disputeOpenedHooks): void {
+			$disputeOpenedHooks++;
+		});
+
+		try {
+			// 1. Purchase creates Order with ?canceled=1 default cancel_url, then webhook-first PAYMENT.CAPTURE.COMPLETED stores capture_id
+			$http
+				->push(200, ['access_token' => 'tok_e2e_pp', 'expires_in' => 3600])
+				->push(201, [
+					'id' => 'ORD-E2E-' . $suffix,
+					'status' => 'PAYER_ACTION_REQUIRED',
+					'links' => [
+						['rel' => 'payer-action', 'href' => 'https://www.sandbox.paypal.com/checkoutnow?token=ORD-E2E-' . $suffix],
+					],
+				]);
+			$tx = $payments->purchase(new PaymentIntentRequest(
+				amount: Money::fromMinor(4950, 'USD'),
+				gatewayHandle: $gwHandle,
+				payableModule: 'PayPalE2E',
+				payableType: 'order',
+				payableId: 'pp-ord-' . $suffix,
+				payableReference: 'PP-ORD-' . $suffix,
+				returnUrl: 'https://shop.example.test/return/pp',
+			));
+			expect($tx->status)->toBe(TransactionStatus::Redirect);
+			$orderReqBody = json_decode($http->requests[1]['body'], true, 32, JSON_THROW_ON_ERROR);
+			expect((string) ($orderReqBody['payment_source']['paypal']['experience_context']['cancel_url'] ?? ''))->toContain('canceled=1');
+
+			// Webhook-first settlement persists capture_id so subsequent refund() and CUSTOMER.DISPUTE.* both work!
+			$http->push(200, ['verification_status' => 'SUCCESS']);
+			$capWhBody = (string) json_encode([
+				'id' => 'WH-CAP-E2E-' . $suffix,
+				'event_type' => 'PAYMENT.CAPTURE.COMPLETED',
+				'resource' => [
+					'id' => 'CAP-E2E-' . $suffix,
+					'status' => 'COMPLETED',
+					'custom_id' => $tx->hash,
+					'amount' => ['currency_code' => 'USD', 'value' => '49.50'],
+					'supplementary_data' => ['related_ids' => ['order_id' => 'ORD-E2E-' . $suffix]],
+				],
+			]);
+			$capRes = $payments->webhooks()->handleIncoming($gwHandle, $capWhBody, $whHeaders);
+			expect($capRes['status'])->toBe(200);
+			$settledTx = $payments->service()->getTransaction($tx->id);
+			expect($settledTx?->status)->toBe(TransactionStatus::Success)
+				->and($settledTx?->responseData['capture_id'] ?? '')->toBe('CAP-E2E-' . $suffix);
+
+			// Refund after webhook-only settlement posts to /v2/payments/captures/CAP-E2E-.../refund (NOT Order ID!)
+			$http->push(201, ['id' => 'REF-E2E-' . $suffix, 'status' => 'COMPLETED']);
+			$refTx = $payments->refund($settledTx, Money::fromMinor(1000, 'USD'), 'Partial E2E refund');
+			expect($refTx->status)->toBe(TransactionStatus::Success)
+				->and($http->requests[count($http->requests) - 1]['url'])->toContain('/v2/payments/captures/CAP-E2E-' . $suffix . '/refund');
+
+			// CUSTOMER.DISPUTE.CREATED referencing Capture ID resolves parent Purchase via settlement ref fallback!
+			$http->push(200, ['verification_status' => 'SUCCESS']);
+			$dispWhBody = (string) json_encode([
+				'id' => 'WH-DISP-E2E-' . $suffix,
+				'event_type' => 'CUSTOMER.DISPUTE.CREATED',
+				'resource' => [
+					'dispute_id' => 'PP-D-E2E-' . $suffix,
+					'status' => 'OPEN',
+					'reason' => 'UNAUTHORIZED',
+					'dispute_amount' => ['currency_code' => 'USD', 'value' => '49.50'],
+					'disputed_transactions' => [['seller_transaction_id' => 'CAP-E2E-' . $suffix]],
+				],
+			]);
+			$dispRes = $payments->webhooks()->handleIncoming($gwHandle, $dispWhBody, $whHeaders);
+			expect($dispRes['status'])->toBe(200)
+				->and($disputeOpenedHooks)->toBe(1);
+
+			// 2. Payouts v1 createTransfer uses `currency` (NOT `currency_code`)
+			$http->push(201, ['batch_header' => ['payout_batch_id' => 'BATCH-E2E-1', 'batch_status' => 'PENDING']]);
+			$transfer = $payments->createMarketplaceTransfer($gwHandle, 'seller@example.test', Money::fromMinor(2500, 'USD'), 'CAP-E2E-' . $suffix);
+			expect($transfer['transferId'])->toBe('BATCH-E2E-1');
+			$payoutBody = json_decode($http->requests[count($http->requests) - 1]['body'], true, 32, JSON_THROW_ON_ERROR);
+			expect($payoutBody['items'][0]['amount'] ?? [])->toBe(['currency' => 'USD', 'value' => '25.00']);
+
+			// 3. Subscription: cancel_url fallback works + PAYMENT.SALE.COMPLETED marks invoice paid & fires afterInvoicePaid + deferred cancel(false) does NOT call /cancel
+			$http->push(201, [
+				'id' => 'I-SUB-E2E-' . $suffix,
+				'status' => 'ACTIVE',
+				'links' => [['rel' => 'approve', 'href' => 'https://www.sandbox.paypal.com/webapps/billing/subscriptions?ba_token=BA-E2E']],
+			]);
+			$sub = $payments->subscriptions()->subscribe([
+				'plan_handle' => $planHandle,
+				'gateway_handle' => $gwHandle,
+				'customer_email' => 'sub@example.test',
+				'return_url' => 'https://shop.example.test/billing/return',
+			]);
+			$subReqBody = json_decode($http->requests[count($http->requests) - 1]['body'], true, 32, JSON_THROW_ON_ERROR);
+			expect($subReqBody['application_context']['cancel_url'] ?? '')->toBe('https://shop.example.test/billing/return');
+
+			$http->push(200, ['verification_status' => 'SUCCESS']);
+			$saleWhBody = (string) json_encode([
+				'id' => 'WH-SALE-E2E-' . $suffix,
+				'event_type' => 'PAYMENT.SALE.COMPLETED',
+				'resource' => [
+					'id' => 'SALE-E2E-' . $suffix,
+					'billing_agreement_id' => 'I-SUB-E2E-' . $suffix,
+					'amount' => ['currency' => 'USD', 'total' => '19.00'],
+				],
+			]);
+			$beforeInvHooks = $invoicePaidHooks;
+			$payments->webhooks()->handleIncoming($gwHandle, $saleWhBody, $whHeaders);
+			$saleInv = $payments->tables()->findInvoiceByExternalId($gwHandle, 'SALE-E2E-' . $suffix);
+			expect($saleInv?->status)->toBe('paid')
+				->and($invoicePaidHooks)->toBeGreaterThan($beforeInvHooks);
+
+			// Deferred cancel(false) makes ZERO HTTP calls and keeps subscription active with cancelAtPeriodEnd=true
+			$reqCountBeforeCancel = count($http->requests);
+			$deferred = $payments->subscriptions()->cancel($sub->id, false, 'Cancel at end');
+			expect($deferred->cancelAtPeriodEnd)->toBeTrue()
+				->and(count($http->requests))->toBe($reqCountBeforeCancel);
+		} finally {
+			$payments->removeHook($h1);
+			$payments->removeHook($h2);
+			$payments->setHttpTransport($prevTransport);
+			$db = $payments->wire()->database;
+			$tables = $payments->tables();
+			foreach ([
+				PaymentsTableManager::TABLE_SUBSCRIPTION_EVENTS,
+				PaymentsTableManager::TABLE_SUBSCRIPTION_INVOICES,
+			] as $tblKey) {
+				try {
+					$t = $db->escapeTable($tables->tableName($tblKey));
+					$subTbl = $db->escapeTable($tables->tableName(PaymentsTableManager::TABLE_SUBSCRIPTIONS));
+					$st = $db->prepare("DELETE FROM `{$t}` WHERE `subscription_id` IN (SELECT `id` FROM `{$subTbl}` WHERE `gateway_handle` = :gw)");
+					$st->bindValue(':gw', $gwHandle, \PDO::PARAM_STR);
+					$db->execute($st);
+				} catch (\Throwable) {
+				}
+			}
+			foreach ([
+				PaymentsTableManager::TABLE_SUBSCRIPTIONS,
+				PaymentsTableManager::TABLE_TRANSACTIONS,
+				PaymentsTableManager::TABLE_SOURCES,
+				PaymentsTableManager::TABLE_WEBHOOK_EVENTS,
+			] as $tblKey) {
+				try {
+					$t = $db->escapeTable($tables->tableName($tblKey));
+					$st = $db->prepare("DELETE FROM `{$t}` WHERE `gateway_handle` = :gw");
+					$st->bindValue(':gw', $gwHandle, \PDO::PARAM_STR);
+					$db->execute($st);
+				} catch (\Throwable) {
+				}
+			}
+			$entries->delete($planEntry->id, true);
+			$entries->delete($gwEntry->id, true);
+		}
+	});
+
+	it('handles Void/PARTIALLY_REFUNDED reconciliation, auth-capture webhook routing, multi-capture refund parentRef, ACTIVE reactivation, relative URLs, and non-USD webhook currency fallback', function (): void {
+		$transport = new FakePayPalFeatureTransport();
+		$gateway = new PayPalGateway($transport);
+		$cfg = [
+			'client_id' => 'pp_client_p1_test',
+			'client_secret' => 'pp_secret_p1_test',
+			'webhook_id' => 'WH-P1-TEST',
+			'brand_name' => 'Demo Brand',
+			'_mode' => 'sandbox',
+		];
+		$tokenResp = ['access_token' => 'tok_p1_test', 'expires_in' => 3600];
+
+		// 1. fetchTransactionStatus for Void calls /v2/payments/authorizations/{id}
+		$transport->push(200, $tokenResp);
+		$transport->push(200, ['id' => 'AUTH12345', 'status' => 'VOIDED']);
+		$voidTx = TransactionRecord::fromRow([
+			'id' => 'tx-pp-void',
+			'hash' => str_repeat('a', 64),
+			'type' => TransactionType::Void->value,
+			'status' => TransactionStatus::Pending->value,
+			'amount_minor' => 5000,
+			'currency' => 'EUR',
+			'payment_amount_minor' => 5000,
+			'payment_currency' => 'EUR',
+			'external_reference' => 'AUTH12345',
+		]);
+		expect($gateway->fetchTransactionStatus($voidTx, $cfg)->status)->toBe(TransactionStatus::Success)
+			->and($transport->requests[1]['url'])->toContain('/v2/payments/authorizations/AUTH12345');
+
+		// Capture PARTIALLY_REFUNDED & REFUNDED map to Success
+		$capTx = TransactionRecord::fromRow([
+			'id' => 'tx-pp-cap',
+			'hash' => str_repeat('b', 64),
+			'type' => TransactionType::Capture->value,
+			'status' => TransactionStatus::Pending->value,
+			'amount_minor' => 5000,
+			'currency' => 'EUR',
+			'payment_amount_minor' => 5000,
+			'payment_currency' => 'EUR',
+			'external_reference' => 'CAP12345',
+		]);
+		$transport->push(200, ['id' => 'CAP12345', 'status' => 'PARTIALLY_REFUNDED']);
+		expect($gateway->fetchTransactionStatus($capTx, $cfg)->status)->toBe(TransactionStatus::Success);
+		$transport->push(200, ['id' => 'CAP12345', 'status' => 'REFUNDED']);
+		expect($gateway->fetchTransactionStatus($capTx, $cfg)->status)->toBe(TransactionStatus::Success);
+
+		// 2. reactivateSubscription on ACTIVE (deferred-canceled) subscription skips /activate
+		$reqBeforeReactivate = count($transport->requests);
+		$transport->push(200, ['id' => 'I-ACTIVESUB1', 'status' => 'ACTIVE']);
+		$react = $gateway->reactivateSubscription('I-ACTIVESUB1', $cfg);
+		expect($react['status'])->toBe('active')
+			->and($react['cancelAtPeriodEnd'])->toBeFalse()
+			->and(count($transport->requests))->toBe($reqBeforeReactivate + 1)
+			->and($transport->requests[$reqBeforeReactivate]['method'])->toBe('GET');
+
+		// 3. createSubscription normalizes relative return_url and never sends partial application_context
+		$reqBeforeSub = count($transport->requests);
+		$transport->push(201, ['id' => 'I-RELURL1', 'status' => 'APPROVAL_PENDING', 'links' => []]);
+		$gateway->createSubscription([
+			'plan_ref' => 'P-PLAN1',
+			'return_url' => '/billing/return',
+			'cancel_url' => '/billing/cancel',
+		], $cfg);
+		$subBody = json_decode((string) $transport->requests[$reqBeforeSub]['body'], true);
+		expect($subBody['application_context']['return_url'] ?? '')->toMatch('#^https?://.+/billing/return$#')
+			->and($subBody['application_context']['cancel_url'] ?? '')->toMatch('#^https?://.+/billing/cancel$#');
+
+		$reqBeforeEmptyUrl = count($transport->requests);
+		$transport->push(201, ['id' => 'I-NOURL1', 'status' => 'APPROVAL_PENDING', 'links' => []]);
+		$gateway->createSubscription(['plan_ref' => 'P-PLAN1'], $cfg);
+		$emptyUrlBody = json_decode((string) $transport->requests[$reqBeforeEmptyUrl]['body'], true);
+		expect(isset($emptyUrlBody['application_context']))->toBeFalse();
+
+		// 4. Webhooks: PAYMENT.CAPTURE.COMPLETED with authorization_id routes to captureId (txHash=null);
+		//    PAYMENT.CAPTURE.REFUNDED sets parentTransactionExternalReference=captureId and currency='' when omitted;
+		//    BILLING.SUBSCRIPTION.PAYMENT.FAILED omits hardcoded USD
+		$whHeaders = [
+			'PayPal-Auth-Algo' => 'SHA256withRSA',
+			'PayPal-Cert-Url' => 'https://api.sandbox.paypal.com/v1/notifications/certs/CERT-1',
+			'PayPal-Transmission-Id' => 'tx-p1-1',
+			'PayPal-Transmission-Sig' => 'sig-p1-1',
+			'PayPal-Transmission-Time' => gmdate('Y-m-d\TH:i:s\Z'),
+		];
+
+		$transport->push(200, ['verification_status' => 'SUCCESS']);
+		$capAuthWh = $gateway->verifyAndParseWebhook((string) json_encode([
+			'id' => 'WH-CAP-AUTH-1',
+			'event_type' => 'PAYMENT.CAPTURE.COMPLETED',
+			'resource' => [
+				'id' => 'CAP999',
+				'custom_id' => str_repeat('c', 64),
+				'supplementary_data' => [
+					'related_ids' => ['order_id' => 'ORD999', 'authorization_id' => 'AUTH999'],
+				],
+			],
+		]), $whHeaders, $cfg);
+		expect($capAuthWh->transactionExternalReference)->toBe('CAP999')
+			->and($capAuthWh->transactionHash)->toBeNull();
+
+		$transport->push(200, ['verification_status' => 'SUCCESS']);
+		$refWh = $gateway->verifyAndParseWebhook((string) json_encode([
+			'id' => 'WH-REF-CAP-1',
+			'event_type' => 'PAYMENT.CAPTURE.REFUNDED',
+			'resource' => [
+				'id' => 'REF999',
+				'amount' => ['value' => '15.00'],
+				'supplementary_data' => ['related_ids' => ['order_id' => 'ORD999']],
+				'links' => [['rel' => 'up', 'href' => 'https://api.sandbox.paypal.com/v2/payments/captures/CAP999']],
+			],
+		]), $whHeaders, $cfg);
+		expect($refWh->refund['parentTransactionExternalReference'] ?? '')->toBe('CAP999')
+			->and($refWh->refund['currency'] ?? null)->toBe('');
+
+		$transport->push(200, ['verification_status' => 'SUCCESS']);
+		$subFailWh = $gateway->verifyAndParseWebhook((string) json_encode([
+			'id' => 'WH-SUB-FAIL-1',
+			'event_type' => 'BILLING.SUBSCRIPTION.PAYMENT.FAILED',
+			'resource' => [
+				'id' => 'I-EURSUB1',
+				'plan_id' => 'P-EUR1',
+			],
+		]), $whHeaders, $cfg);
+		expect($subFailWh->payload['_subscription']['currency'] ?? null)->toBe('');
+	});
 });
