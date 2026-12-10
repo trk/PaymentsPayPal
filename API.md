@@ -6,11 +6,11 @@ Public PHP API for `ProcessWire\PaymentsPayPal`, `Totoglu\PaymentsPayPal\PayPalG
 
 ## Module Facade: `ProcessWire\PaymentsPayPal`
 
-Implements `Module`. Module descriptor: `autoload => false`, `singular => true`, `permanent => false`, `paymentsDriver => true`, `requires => ['PHP>=8.4', 'ProcessWire>=3.0.271', 'Payments']`.
+Implements `Module`. Module metadata is declared in `PaymentsPayPal.info.php`: `autoload => false`, `singular => true`, `permanent => false`, `paymentsDriver => true`, `requires => ['PHP>=8.4', 'ProcessWire>=3.0.271', 'Payments']`.
 
 | Method | Signature | Description |
 |---|---|---|
-| `getModuleInfo` | `public static function getModuleInfo(): array` | Pure static module descriptor. |
+| `wired` | `public function wired(): void` | Registers the `Totoglu\PaymentsPayPal` namespace when wired. |
 | `init` | `public function init(): void` | Hooks `Payments::registerDrivers` lazily. |
 | `gateway` | `public function gateway(): PayPalGateway` | Returns `PayPalGateway` bound to `Payments::http()`. |
 
@@ -52,8 +52,8 @@ Implements `PaymentGatewayInterface`, `SubscriptionGatewayInterface`, `QuantityS
 | `updateSubscriptionQuantity` | `public function updateSubscriptionQuantity(string $subscriptionExternalId, int $quantity, array $gatewayConfig): array` | Updates seat/unit quantity (`POST /v1/billing/subscriptions/{id}/revise`). |
 | `pauseSubscription` | `public function pauseSubscription(string $subscriptionExternalId, array $gatewayConfig): array` | Suspends subscription (`/suspend`). |
 | `resumeSubscription` | `public function resumeSubscription(string $subscriptionExternalId, array $gatewayConfig): array` | Activates subscription (`/activate`). |
-| `reactivateSubscription` | `public function reactivateSubscription(string $subscriptionExternalId, array $gatewayConfig): array` | Delegates to `resumeSubscription()` (`/activate`). |
-| `cancelSubscription` | `public function cancelSubscription(string $subscriptionExternalId, bool $immediately, array $gatewayConfig): array` | Cancels subscription immediately (`/cancel`, returning `cancelAtPeriodEnd => false`). |
+| `reactivateSubscription` | `public function reactivateSubscription(string $subscriptionExternalId, array $gatewayConfig): array` | Fetches remote status (`GET /v1/billing/subscriptions/{id}`): returns `active` with `cancelAtPeriodEnd => false` when already `ACTIVE`, delegates to `resumeSubscription()` (`/activate`) when `SUSPENDED`, or throws `WireException`. |
+| `cancelSubscription` | `public function cancelSubscription(string $subscriptionExternalId, bool $immediately, array $gatewayConfig): array` | Cancels immediately (`POST /v1/billing/subscriptions/{id}/cancel`, `cancelAtPeriodEnd => false`) when `$immediately` is `true`, or returns deferred cancellation (`cancelAtPeriodEnd => true`, `deferred => true`) with zero HTTP calls when `false`. |
 | `customerPortalUrl` | `public function customerPortalUrl(string $customerExternalId, string $returnUrl, array $gatewayConfig): string` | Throws `WireException`; `Payments` automatically uses its signed local self-service portal (`/_payments/portal/{token}`). |
 
 ### Marketplace Splits, Partner Referrals & Payouts (`MarketplaceGatewayInterface`)
@@ -77,14 +77,14 @@ Implements `PaymentGatewayInterface`, `SubscriptionGatewayInterface`, `QuantityS
 - `__construct(HttpTransportInterface $transport, ?callable $clock = null)`
 - `resolveBaseUrl(array $gatewayConfig): string` — Resolves live/sandbox URL from `_mode`/`mode` (or validates `api_base_url` override).
 - `public static function validateBaseUrl(string $rawUrl): string` — Enforces HTTPS on `paypal.com`/`*.paypal.com`, port 443, and zero embedded credentials.
-- `obtainAccessToken(array $gatewayConfig, int $timeoutSeconds = 15): string` — Caches OAuth 2.0 `client_credentials` tokens keyed by `(baseUrl, client_id, client_secret)`.
+- `obtainAccessToken(array $gatewayConfig, int $timeoutSeconds = 15, bool $forceRefresh = false): string` — Caches OAuth 2.0 `client_credentials` tokens keyed by `(baseUrl, client_id, client_secret)` and supports forced refresh on `401`.
 - `clearTokenCache(): void`
 - `request(string $method, string $path, array $gatewayConfig, ?array $payload = null, string $requestId = '', int $timeoutSeconds = 20): array`
 - `public static function extractErrorMessage(array $decoded, int $httpStatus, string $fallback): string`
 
 ### `Totoglu\PaymentsPayPal\PayPalWebhookVerifier`
 
-- Constant: `DEFAULT_TOLERANCE_SECONDS = 300`.
+- Constants: `DEFAULT_TOLERANCE_SECONDS = 300`, `MAX_PAYLOAD_BYTES = 1_048_576`.
 - `__construct(PayPalHttpClient $client, ?callable $clock = null)`
 - `verify(string $rawBody, array $headers, array $gatewayConfig): array` — Validates all 5 required `PAYPAL-*` transmission headers, cert-URL host/path, positive replay tolerance, and `POST /v1/notifications/verify-webhook-signature`.
 - `public static function assertValidCertUrl(string $certUrl): void` — Enforces HTTPS on `paypal.com`/`*.paypal.com` under `/v1/notifications/certs/`.

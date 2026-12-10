@@ -10,7 +10,7 @@ description: "Pure-PHP PayPal REST v2 payment gateway driver for Payments (Order
 
 - Depends ONLY on `Payments` (`trk/processwire-payments`, which provides `Currency` `Money` values and `HttpTransportInterface`).
 - Creates ZERO custom SQL tables, ZERO `Entries` blueprints, and ZERO frontend JS/CSS assets.
-- Declares `'autoload' => false, 'singular' => true, 'paymentsDriver' => true` in `PaymentsPayPal::getModuleInfo()` so `Payments` discovers and boots it lazily on demand.
+- Declares `'autoload' => false, 'singular' => true, 'paymentsDriver' => true` in `PaymentsPayPal.info.php` so `Payments` discovers and boots it lazily on demand.
 - Never reference sibling domain modules or competing payment gateway brands anywhere in code, docs, or tests (enforced by `tests/Unit/LayeringTest.php`).
 
 ## Verification Gates
