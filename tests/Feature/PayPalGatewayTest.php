@@ -1050,5 +1050,41 @@ describe('PaymentsPayPal REST v2 gateway driver', function (): void {
 			],
 		]), $whHeaders, $cfg);
 		expect($subFailWh->payload['_subscription']['currency'] ?? null)->toBe('');
+
+		// 5. completeReturn rejects non-scalar token arrays cleanly without PHP array-to-string warning
+		expect(static fn () => $gateway->completeReturn($capTx, ['token' => ['bad']], $cfg))
+			->toThrow(WireException::class, 'Invalid PayPal return order token');
+
+		// 6. Single-capture refund extracts feeMinor and netMinor from seller_payable_breakdown
+		$transport->push(201, [
+			'id' => 'REF-FEE-1',
+			'status' => 'COMPLETED',
+			'seller_payable_breakdown' => [
+				'paypal_fee' => ['currency_code' => 'EUR', 'value' => '0.75'],
+				'net_amount' => ['currency_code' => 'EUR', 'value' => '19.25'],
+			],
+		]);
+		$refFeeOut = $gateway->refund($capTx, Money::fromMinor(2000, 'EUR'), 'Fee breakdown test', $cfg);
+		expect($refFeeOut->status)->toBe(TransactionStatus::Success)
+			->and($refFeeOut->feeMinor)->toBe(75)
+			->and($refFeeOut->netMinor)->toBe(1925);
+
+		// 7. createOrder normalizes relative returnUrl to absolute HTTP(S) URL
+		$reqBeforeRelOrder = count($transport->requests);
+		$transport->push(201, [
+			'id' => 'ORD-REL-1',
+			'status' => 'PAYER_ACTION_REQUIRED',
+			'links' => [
+				['rel' => 'payer-action', 'href' => 'https://www.sandbox.paypal.com/checkoutnow?token=ORD-REL-1'],
+			],
+		]);
+		$gateway->purchase(new PaymentIntentRequest(
+			amount: Money::fromMinor(2500, 'EUR'),
+			payableReference: 'REL-ORD-1',
+			returnUrl: '/checkout/return',
+		), $cfg);
+		$relOrderBody = json_decode((string) $transport->requests[$reqBeforeRelOrder]['body'], true, 32, JSON_THROW_ON_ERROR);
+		expect($relOrderBody['payment_source']['paypal']['experience_context']['return_url'] ?? '')
+			->toMatch('#^https?://.+/checkout/return$#');
 	});
 });

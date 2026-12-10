@@ -137,5 +137,75 @@ describe('PayPalHttpClient and PayPalWebhookVerifier', function (): void {
 		$transport->pushJson(200, ['verification_status' => 'FAILURE']);
 		expect(static fn () => $verifier->verify($rawBody, $validHeaders, $config))
 			->toThrow(WireException::class);
+
+		// 5. Relative timestamp string rejected before HTTP call
+		$relativeTimeHeaders = $validHeaders;
+		$relativeTimeHeaders['PAYPAL-TRANSMISSION-TIME'] = 'now';
+		expect(static fn () => $verifier->verify($rawBody, $relativeTimeHeaders, $config))
+			->toThrow(WireException::class, 'Invalid PayPal-Transmission-Time');
+
+		// 6. URL-encoded traversal in cert URL rejected
+		$encodedTraversalHeaders = $validHeaders;
+		$encodedTraversalHeaders['PAYPAL-CERT-URL'] = 'https://api.sandbox.paypal.com/v1/notifications/certs/%2e%2e/evil';
+		expect(static fn () => $verifier->verify($rawBody, $encodedTraversalHeaders, $config))
+			->toThrow(WireException::class, 'PayPal-Cert-Url');
+
+		// 7. Oversized webhook payload rejected before JSON decode
+		$oversizedBody = '{"id":"WH-BIG","pad":"' . str_repeat('x', PayPalWebhookVerifier::MAX_PAYLOAD_BYTES) . '"}';
+		expect(static fn () => $verifier->verify($oversizedBody, $validHeaders, $config))
+			->toThrow(WireException::class, 'maximum allowed size');
+	});
+
+	it('redacts raw secrets and Basic credentials in transport exceptions and strips CRLF from PayPal-Request-Id', function (): void {
+		$secret = 'csec_super_secret_!@#';
+		$clientId = 'cid_scrub_1';
+		$basic = base64_encode($clientId . ':' . $secret);
+
+		$throwingTransport = new class ($secret, $basic) implements HttpTransportInterface {
+			public function __construct(
+				private readonly string $secret,
+				private readonly string $basic,
+			) {
+			}
+
+			public function request(
+				string $method,
+				string $url,
+				array $headers = [],
+				string $body = '',
+				int $timeoutSeconds = 15,
+			): HttpResponse {
+				throw new \RuntimeException("Transport failed with {$this->secret} and {$this->basic}");
+			}
+		};
+
+		$client = new PayPalHttpClient($throwingTransport);
+		try {
+			$client->obtainAccessToken([
+				'client_id' => $clientId,
+				'client_secret' => $secret,
+				'test_mode' => true,
+			]);
+			expect(false)->toBeTrue('Expected WireException');
+		} catch (WireException $e) {
+			expect($e->getMessage())->not->toContain($secret)
+				->and($e->getMessage())->not->toContain($basic)
+				->and($e->getPrevious())->toBeNull();
+		}
+
+		$transport = new FakePayPalUnitTransport();
+		$transport
+			->pushJson(200, ['access_token' => 'tok_crlf', 'expires_in' => 3600])
+			->pushJson(201, ['id' => 'ORD-CRLF-1']);
+		$crlfClient = new PayPalHttpClient($transport);
+		$crlfClient->request(
+			'POST',
+			'/v2/checkout/orders',
+			['client_id' => $clientId, 'client_secret' => $secret, 'test_mode' => true],
+			['intent' => 'CAPTURE'],
+			"req-123\r\nX-Injected: evil"
+		);
+		expect($transport->requests[1]['headers']['PayPal-Request-Id'] ?? '')
+			->toBe('req-123X-Injected: evil');
 	});
 });
