@@ -125,7 +125,7 @@ final class PayPalGateway extends Wire implements
 			],
 			[
 				'name' => 'client_secret',
-				'type' => 'password',
+				'type' => 'secret',
 				'secret' => true,
 				'isSecret' => true,
 				'secretMasked' => true,
@@ -338,12 +338,18 @@ final class PayPalGateway extends Wire implements
 				default => TransactionStatus::Failed,
 			};
 
+			$refundCurrency = $amount instanceof Money ? $amount->currency : $paidTx->paymentAmount->currency;
+			$refundMinorUnits = $amount instanceof Money ? $amount->minorUnits : $paidTx->paymentAmount->minorUnits;
+			[$feeMinor, $netMinor] = $this->extractPayPalFees($resp, $refundCurrency, $refundMinorUnits);
+
 			return new TransactionOutcome(
 				status: $status,
 				externalReference: $refundId !== '' ? $refundId : $captureId,
 				message: $status === TransactionStatus::Success ? 'PayPal refund completed.' : "PayPal refund status: {$rawStatus}.",
 				settledAmount: $status === TransactionStatus::Success ? ($amount ?? $paidTx->paymentAmount) : null,
 				rawResponse: $resp,
+				feeMinor: $feeMinor,
+				netMinor: $netMinor,
 			);
 		}
 
@@ -463,7 +469,11 @@ final class PayPalGateway extends Wire implements
 	public function completeReturn(TransactionRecord $tx, array $requestData, array $gatewayConfig): TransactionOutcome
 	{
 		$extRef = trim($tx->externalReference);
-		$reqOrderId = trim((string) ($requestData['token'] ?? ($requestData['order_id'] ?? '')));
+		$rawReqOrderId = $requestData['token'] ?? ($requestData['order_id'] ?? '');
+		if ($rawReqOrderId !== '' && !is_scalar($rawReqOrderId)) {
+			throw new WireException('Invalid PayPal return order token.');
+		}
+		$reqOrderId = trim((string) $rawReqOrderId);
 
 		if ($extRef !== '' && $reqOrderId !== '' && $reqOrderId !== $extRef) {
 			throw new WireException('Return PayPal order token does not match transaction reference.');
@@ -886,7 +896,7 @@ final class PayPalGateway extends Wire implements
 		if ($email !== '') {
 			$body['email'] = $email;
 		}
-		$returnUrl = self::sanitizeHttpUrl(trim((string) ($payload['return_url'] ?? '')));
+		$returnUrl = $this->normalizeHttpUrl(trim((string) ($payload['return_url'] ?? '')));
 		if ($returnUrl !== '') {
 			$body['partner_config_override'] = [
 				'return_url' => $returnUrl,
@@ -1199,11 +1209,11 @@ final class PayPalGateway extends Wire implements
 		if ($brandName !== '') {
 			$experience['brand_name'] = mb_substr($brandName, 0, 127, 'UTF-8');
 		}
-		$cleanReturnUrl = self::sanitizeHttpUrl($request->returnUrl);
+		$cleanReturnUrl = $this->normalizeHttpUrl($request->returnUrl);
 		if ($cleanReturnUrl !== '') {
 			$experience['return_url'] = $cleanReturnUrl;
 		}
-		$cleanCancelUrl = self::sanitizeHttpUrl($request->cancelUrl);
+		$cleanCancelUrl = $this->normalizeHttpUrl($request->cancelUrl);
 		if ($cleanCancelUrl === '' && $cleanReturnUrl !== '') {
 			$sep = str_contains($cleanReturnUrl, '?') ? '&' : '?';
 			$cleanCancelUrl = $cleanReturnUrl . $sep . 'canceled=1';
@@ -1700,7 +1710,7 @@ final class PayPalGateway extends Wire implements
 	{
 		$breakdown = is_array($captureObj['seller_receivable_breakdown'] ?? null)
 			? $captureObj['seller_receivable_breakdown']
-			: null;
+			: (is_array($captureObj['seller_payable_breakdown'] ?? null) ? $captureObj['seller_payable_breakdown'] : null);
 		if ($breakdown === null) {
 			return [0, 0];
 		}
@@ -1884,16 +1894,14 @@ final class PayPalGateway extends Wire implements
 		if ($clean === '' || preg_match('/[\x00-\x1F\x7F]/', $clean) === 1) {
 			return '';
 		}
-		if (filter_var($clean, FILTER_VALIDATE_URL) === false) {
-			return '';
-		}
 		$parts = parse_url($clean);
 		if (!is_array($parts)) {
 			return '';
 		}
 		$scheme = strtolower((string) ($parts['scheme'] ?? ''));
 		$host = strtolower(trim((string) ($parts['host'] ?? '')));
-		$isPayPalHost = $host === 'paypal.com' || str_ends_with($host, '.paypal.com');
+		$isValidHostname = preg_match('/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/', $host) === 1;
+		$isPayPalHost = $isValidHostname && ($host === 'paypal.com' || str_ends_with($host, '.paypal.com'));
 		if (
 			$scheme !== 'https'
 			|| !$isPayPalHost
@@ -2015,11 +2023,11 @@ final class PayPalGateway extends Wire implements
 			return '';
 		}
 		if (str_starts_with($clean, '/') && !str_starts_with($clean, '//')) {
-			$root = $this->wire() instanceof \ProcessWire\ProcessWire
+			$root = $this->wire() instanceof ProcessWire
 				? rtrim((string) $this->wire()->config->urls->httpRoot, '/')
 				: '';
 			if ($root === '' || !preg_match('#^https?://#i', $root)) {
-				$host = $this->wire() instanceof \ProcessWire\ProcessWire
+				$host = $this->wire() instanceof ProcessWire
 					? trim((string) $this->wire()->config->httpHost)
 					: '';
 				$root = 'https://' . ($host !== '' ? $host : 'localhost');

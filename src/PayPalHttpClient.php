@@ -126,13 +126,15 @@ final class PayPalHttpClient
 				$timeoutSeconds
 			);
 		} catch (\Throwable $e) {
-			throw new WireException('PayPal OAuth transport error: ' . self::scrubSecrets($e->getMessage(), $clientSecret), 0, $e);
+			$scrubbed = self::scrubSecrets($e->getMessage(), $clientId, $clientSecret);
+			throw new WireException('PayPal OAuth transport error: ' . $scrubbed, 0, $scrubbed === $e->getMessage() ? $e : null);
 		}
 
 		$decoded = $this->decodeJsonObject($response->body, $response->isSuccess());
 		if (!$response->isSuccess()) {
 			throw new WireException(self::scrubSecrets(
 				self::extractErrorMessage($decoded, $response->statusCode, 'PayPal OAuth token request failed.'),
+				$clientId,
 				$clientSecret
 			));
 		}
@@ -199,7 +201,8 @@ final class PayPalHttpClient
 			}
 		}
 
-		$cleanReqId = trim($requestId);
+		$cleanReqId = preg_replace('/[\x00-\x1F\x7F]+/', '', trim($requestId));
+		$cleanReqId = is_string($cleanReqId) ? trim($cleanReqId) : '';
 		if ($cleanReqId !== '' && in_array($normMethod, ['POST', 'PATCH'], true)) {
 			$headers['PayPal-Request-Id'] = substr($cleanReqId, 0, 108);
 		}
@@ -207,7 +210,8 @@ final class PayPalHttpClient
 		try {
 			$response = $this->transport->request($normMethod, $url, $headers, $body, $timeoutSeconds);
 		} catch (\Throwable $e) {
-			throw new WireException('PayPal API transport error: ' . self::scrubSecrets($e->getMessage(), $clientSecret, $token), 0, $e);
+			$scrubbed = self::scrubSecrets($e->getMessage(), $clientId, $clientSecret, $token);
+			throw new WireException('PayPal API transport error: ' . $scrubbed, 0, $scrubbed === $e->getMessage() ? $e : null);
 		}
 
 		if ($response->statusCode === 401) {
@@ -218,7 +222,8 @@ final class PayPalHttpClient
 			try {
 				$response = $this->transport->request($normMethod, $url, $headers, $body, $timeoutSeconds);
 			} catch (\Throwable $e) {
-				throw new WireException('PayPal API transport error: ' . self::scrubSecrets($e->getMessage(), $clientSecret, $token), 0, $e);
+				$scrubbed = self::scrubSecrets($e->getMessage(), $clientId, $clientSecret, $token);
+				throw new WireException('PayPal API transport error: ' . $scrubbed, 0, $scrubbed === $e->getMessage() ? $e : null);
 			}
 		}
 
@@ -234,6 +239,7 @@ final class PayPalHttpClient
 		if (!$response->isSuccess()) {
 			throw new WireException(self::scrubSecrets(
 				self::extractErrorMessage($decoded, $response->statusCode, 'PayPal API request failed.'),
+				$clientId,
 				$clientSecret,
 				$token
 			));
@@ -247,11 +253,18 @@ final class PayPalHttpClient
 		return $baseUrl . '|' . hash('sha256', $clientId . "\0" . $clientSecret);
 	}
 
-	private static function scrubSecrets(string $message, string $clientSecret, string $accessToken = ''): string
+	private static function scrubSecrets(string $message, string $clientId, string $clientSecret, string $accessToken = ''): string
 	{
 		$scrubbed = $message;
 		if ($clientSecret !== '') {
 			$scrubbed = str_replace($clientSecret, '[REDACTED]', $scrubbed);
+			$encodedSecret = rawurlencode($clientSecret);
+			if ($encodedSecret !== $clientSecret) {
+				$scrubbed = str_replace($encodedSecret, '[REDACTED]', $scrubbed);
+			}
+			if ($clientId !== '') {
+				$scrubbed = str_replace(base64_encode($clientId . ':' . $clientSecret), '[REDACTED]', $scrubbed);
+			}
 		}
 		if ($accessToken !== '') {
 			$scrubbed = str_replace($accessToken, '[REDACTED]', $scrubbed);

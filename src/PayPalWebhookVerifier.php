@@ -13,6 +13,7 @@ use ProcessWire\WireException;
 final class PayPalWebhookVerifier
 {
 	public const int DEFAULT_TOLERANCE_SECONDS = 300;
+	public const int MAX_PAYLOAD_BYTES = 1_048_576;
 
 	/** @var ?\Closure(): int */
 	private readonly ?\Closure $clock;
@@ -70,12 +71,23 @@ final class PayPalWebhookVerifier
 			? self::DEFAULT_TOLERANCE_SECONDS
 			: (int) $rawTolerance;
 
-		$ts = strtotime($transmissionTime);
-		if ($ts === false) {
+		if (preg_match('/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/', $transmissionTime) !== 1) {
+			throw new WireException('Invalid PayPal-Transmission-Time header.');
+		}
+		try {
+			$ts = (new \DateTimeImmutable($transmissionTime))->getTimestamp();
+		} catch (\Throwable) {
 			throw new WireException('Invalid PayPal-Transmission-Time header.');
 		}
 		if (abs($this->now() - $ts) > $tolerance) {
 			throw new WireException('PayPal webhook transmission timestamp exceeds allowed replay tolerance.');
+		}
+
+		if (trim($rawBody) === '') {
+			throw new WireException('PayPal webhook JSON payload cannot be empty.');
+		}
+		if (strlen($rawBody) > self::MAX_PAYLOAD_BYTES) {
+			throw new WireException('PayPal webhook payload exceeds maximum allowed size.');
 		}
 
 		try {
@@ -139,6 +151,8 @@ final class PayPalWebhookVerifier
 		$path = (string) ($parts['path'] ?? '');
 		$isValidHostname = preg_match('/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/', $host) === 1;
 		$isValidHost = $isValidHostname && ($host === 'paypal.com' || str_ends_with($host, '.paypal.com'));
+		$decodedPath = rawurldecode($path);
+		$certSuffix = substr($decodedPath, strlen('/v1/notifications/certs/'));
 		if (
 			$scheme !== 'https'
 			|| !$isValidHost
@@ -148,8 +162,12 @@ final class PayPalWebhookVerifier
 			|| isset($parts['fragment'])
 			|| (isset($parts['port']) && (int) $parts['port'] !== 443)
 			|| !str_starts_with($path, '/v1/notifications/certs/')
+			|| !str_starts_with($decodedPath, '/v1/notifications/certs/')
+			|| $certSuffix === ''
 			|| str_contains($path, '..')
 			|| str_contains($path, '\\')
+			|| str_contains($decodedPath, '..')
+			|| str_contains($decodedPath, '\\')
 		) {
 			throw new WireException('PayPal-Cert-Url must be an HTTPS URL hosted on paypal.com under /v1/notifications/certs/.');
 		}
